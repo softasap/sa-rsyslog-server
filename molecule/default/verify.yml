@@ -1,0 +1,196 @@
+---
+# Verify playbook for the default (libvirt) scenario.
+# rsyslog server acceptance (workability proof — the pipeline actually
+# collects):
+#   1. service active+enabled (systemctl queries; openrc rc-service alpine)
+#   2. config valid: rsyslogd -N1 exit 0
+#   3. 514/tcp AND 514/udp listeners bound (the role's remote-collection)
+#   4. GOLD local flow: logger marker lands in the family log file
+#   5. GOLD remote flow: logger -n 127.0.0.1 (tcp AND udp) markers land too
+#      — the server role's actual purpose
+- name: Verify rsyslog server installation
+  hosts: all
+  gather_facts: true
+  become: true
+  vars:
+    rsyslog_family_log: "{{ '/var/log/syslog' if ansible_os_family == 'Debian' else '/var/log/messages' }}"
+  tasks:
+    - name: Verify | Display role under test
+      ansible.builtin.debug:
+        var: role_under_test
+
+    - name: Verify | Collect package facts
+      ansible.builtin.package_facts:
+        manager: auto
+
+    - name: Verify | Assert rsyslog package present
+      ansible.builtin.assert:
+        that:
+          - "'rsyslog' in ansible_facts.packages"
+        fail_msg: "rsyslog package is not installed"
+        success_msg: "rsyslog package is installed"
+
+    - name: Verify | Assert config valid (rsyslogd -N1)
+      ansible.builtin.command: rsyslogd -N1
+      changed_when: false
+      register: rsyslog_config_check
+
+    - name: Verify | Assert config validation exit 0
+      ansible.builtin.assert:
+        that:
+          - rsyslog_config_check.rc == 0
+        fail_msg: "rsyslogd -N1 rejected the configuration"
+        success_msg: "rsyslogd -N1 accepts the configuration"
+
+    - name: Verify | Assert service is active (systemd)
+      ansible.builtin.command: systemctl is-active rsyslog
+      changed_when: false
+      register: rsyslog_service_active
+      # noqa: command-instead-of-module
+      when: ansible_service_mgr == 'systemd'
+
+    - name: Verify | Assert service is enabled (systemd)
+      ansible.builtin.command: systemctl is-enabled rsyslog
+      changed_when: false
+      register: rsyslog_service_enabled
+      # noqa: command-instead-of-module
+      when: ansible_service_mgr == 'systemd'
+
+    - name: Verify | Assert rsyslog service running and enabled (systemd)
+      ansible.builtin.assert:
+        that:
+          - rsyslog_service_active.stdout | trim == 'active'
+          - rsyslog_service_enabled.stdout | trim == 'enabled'
+        fail_msg: "rsyslog service is not running/enabled"
+        success_msg: "rsyslog service is running and enabled"
+      when: ansible_service_mgr == 'systemd'
+
+    - name: Verify | Assert rsyslog service status (openrc/alpine)
+      ansible.builtin.command: rc-service rsyslog status
+      changed_when: false
+      register: rsyslog_openrc_status
+      # noqa: command-instead-of-module
+      when: ansible_service_mgr == 'openrc'
+
+    - name: Verify | Assert rsyslog service started (openrc/alpine)
+      ansible.builtin.assert:
+        that:
+          - rsyslog_openrc_status.rc == 0
+        fail_msg: "rsyslog openrc service is not started"
+        success_msg: "rsyslog openrc service is started"
+      when: ansible_service_mgr == 'openrc'
+
+    - name: Verify | Collect TCP listeners (ss)
+      ansible.builtin.command: ss -tln
+      changed_when: false
+      register: rsyslog_tcp_ss
+      when: ansible_os_family != 'Alpine'
+
+    - name: Verify | Collect TCP listeners (netstat, alpine busybox)
+      ansible.builtin.command: netstat -tln
+      changed_when: false
+      register: rsyslog_tcp_netstat
+      when: ansible_os_family == 'Alpine'
+
+    - name: Verify | Collect UDP listeners (ss)
+      ansible.builtin.command: ss -uln
+      changed_when: false
+      register: rsyslog_udp_ss
+      when: ansible_os_family != 'Alpine'
+
+    - name: Verify | Collect UDP listeners (netstat, alpine busybox)
+      ansible.builtin.command: netstat -uln
+      changed_when: false
+      register: rsyslog_udp_netstat
+      when: ansible_os_family == 'Alpine'
+
+    - name: Verify | Assert 514/tcp and 514/udp listeners bound
+      vars:
+        rsyslog_tcp_dump: "{{ rsyslog_tcp_ss.stdout if ansible_os_family != 'Alpine' else rsyslog_tcp_netstat.stdout }}"
+        rsyslog_udp_dump: "{{ rsyslog_udp_ss.stdout if ansible_os_family != 'Alpine' else rsyslog_udp_netstat.stdout }}"
+      ansible.builtin.assert:
+        that:
+          - "':514' in rsyslog_tcp_dump"
+          - "':514' in rsyslog_udp_dump"
+        fail_msg: "the remote-collection listeners (514/tcp, 514/udp) are not bound"
+        success_msg: "remote-collection listeners bound on 514/tcp and 514/udp"
+
+    - name: Verify | GOLD local | logger a unique marker
+      ansible.builtin.command: logger 'MOLECULE-ACCEPTANCE-rsyslog'
+      changed_when: false
+
+    - name: Verify | GOLD local | Assert the marker lands in the family log file
+      ansible.builtin.shell: "grep -c 'MOLECULE-ACCEPTANCE-rsyslog' {{ rsyslog_family_log }}"
+      changed_when: false
+      register: local_flow
+      retries: 10
+      delay: 2
+      until: local_flow.stdout | int > 0
+
+    - name: Verify | Assert local log-flow works
+      ansible.builtin.assert:
+        that:
+          - local_flow.stdout | int > 0
+        fail_msg: "the local logger marker never reached {{ rsyslog_family_log }}"
+        success_msg: "local log-flow works (marker collected into {{ rsyslog_family_log }})"
+
+    - name: Verify | GOLD remote | Send markers to the 514/tcp and 514/udp listeners
+      # util-linux logger supports TCP (-T) and UDP (-d) remote syslog; the
+      # alpine busybox logger only speaks UDP via printf|nc
+      ansible.builtin.shell: |
+        if command -v logger >/dev/null 2>&1 && logger --help 2>&1 | grep -q -- '-T,'; then
+          logger -n 127.0.0.1 -P 514 -T 'MOLECULE-REMOTE-TCP-rsyslog'
+          logger -n 127.0.0.1 -P 514 -d 'MOLECULE-REMOTE-UDP-rsyslog'
+        else
+          printf '<13>MOLECULE-REMOTE-UDP-rsyslog' | nc -u -w 2 127.0.0.1 514
+        fi
+      args:
+        executable: /bin/bash
+      changed_when: false
+
+    - name: Verify | GOLD remote | Assert the TCP remote marker lands
+      ansible.builtin.shell: "grep -c 'MOLECULE-REMOTE-TCP-rsyslog' {{ rsyslog_family_log }}"
+      changed_when: false
+      register: remote_tcp_flow
+      retries: 10
+      delay: 2
+      until: remote_tcp_flow.stdout | int > 0
+      when: ansible_os_family != 'Alpine'
+
+    - name: Verify | Assert remote TCP log-flow works
+      ansible.builtin.assert:
+        that:
+          - remote_tcp_flow.stdout | int > 0
+        fail_msg: "the remote TCP marker never reached {{ rsyslog_family_log }}"
+        success_msg: "remote TCP log-flow works (marker collected into {{ rsyslog_family_log }})"
+      when: ansible_os_family != 'Alpine'
+
+    - name: Verify | GOLD remote | Send a UDP marker via busybox nc (alpine)
+      ansible.builtin.shell: "printf '<13>MOLECULE-REMOTE-UDP-rsyslog' | nc -u -w 2 127.0.0.1 514"
+      changed_when: false
+      failed_when: false
+      when: ansible_os_family == 'Alpine'
+
+    - name: Verify | GOLD remote | Assert the UDP remote marker lands
+      ansible.builtin.shell: "grep -c 'MOLECULE-REMOTE-UDP-rsyslog' {{ rsyslog_family_log }}"
+      changed_when: false
+      register: remote_udp_flow
+      retries: 10
+      delay: 2
+      until: remote_udp_flow.stdout | int > 0
+
+    - name: Verify | Assert remote UDP log-flow works
+      ansible.builtin.assert:
+        that:
+          - remote_udp_flow.stdout | int > 0
+        fail_msg: "the remote UDP marker never reached {{ rsyslog_family_log }}"
+        success_msg: "remote UDP log-flow works (marker collected into {{ rsyslog_family_log }})"
+
+    - name: Verify | Report rsyslog version
+      ansible.builtin.shell: "rsyslogd -v | head -1"
+      changed_when: false
+      register: rsyslog_version_out
+
+    - name: Verify | Show rsyslog version
+      ansible.builtin.debug:
+        msg: "rsyslogd reports {{ rsyslog_version_out.stdout | trim }} (package {{ ansible_facts.packages['rsyslog'][0].version | default('n/a') }})"

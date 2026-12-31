@@ -1,48 +1,102 @@
 ---
+  - name: RSysLog | Install base packages (Debian/Ubuntu)
+    ansible.builtin.apt:
+      name:
+        - rsyslog
+        - rsyslog-gnutls
+        - ca-certificates
+      state: present
+    become: true
+    when: ansible_os_family == 'Debian'
+    tags:
+      - rsyslog
 
-  - name: RSysLog | Install base packages
-    apt: pkg="{{ item }}"
-    become: yes
-    with_items:
-      - "rsyslog"
-      - "rsyslog-gnutls"
-      - "ca-certificates"
+  - name: RSysLog | Install base packages (EL9, AppStream)
+    ansible.builtin.dnf:
+      name:
+        - rsyslog
+        - ca-certificates
+      state: present
+    become: true
+    when: ansible_os_family == 'RedHat'
+    tags:
+      - rsyslog
+
+  - name: RSysLog | Install base packages (Alpine)
+    community.general.apk:
+      name:
+        - rsyslog
+        - ca-certificates-bundle
+      state: present
+    become: true
+    when: ansible_os_family == 'Alpine'
     tags:
       - rsyslog
 
   - name: RSysLog | Patch /etc/rsyslog.conf for remote collecting and enable conf.d parts.
-    lineinfile:
-      dest=/etc/rsyslog.conf
-      regexp="{{ item.regexp }}"
-      line="{{ item.line }}"
-      insertafter="{{ item.insertafter | default('EOF') }}"
-    with_items: "{{ rsyslog_conf_default_props | default([]) }}"
-    become: yes
+    ansible.builtin.lineinfile:
+      dest: /etc/rsyslog.conf
+      regexp: "{{ item.regexp }}"
+      line: "{{ item.line }}"
+      insertafter: "{{ item.insertafter | default('EOF') }}"
+    with_items: "{{ rsyslog_conf_required_props | default([]) }}"
+    become: true
+    notify: RSysLog | Restart rsyslog
     tags:
       - rsyslog
 
   - name: RSysLog | Patch /etc/rsyslog.conf for server specific rsyslog.conf parts
-    lineinfile:
-      dest=/etc/rsyslog.conf
-      regexp="{{ item.regexp }}"
-      line="{{ item.line }}"
-      insertafter="{{ item.insertafter | default('EOF') }}"
+    ansible.builtin.lineinfile:
+      dest: /etc/rsyslog.conf
+      regexp: "{{ item.regexp }}"
+      line: "{{ item.line }}"
+      insertafter: "{{ item.insertafter | default('EOF') }}"
     with_items: "{{ rsyslog_conf_props | default([]) }}"
-    become: yes
+    become: true
+    notify: RSysLog | Restart rsyslog
     tags:
       - rsyslog
 
   - name: RSysLog | Insert server specific configuration pieces
-    template: src="{{ item.src }}" dest="/etc/rsyslog.d/{{ item.dest }}.conf"
+    ansible.builtin.template:
+      src: "{{ item.src }}"
+      dest: "/etc/rsyslog.d/{{ item.dest }}.conf"
+      owner: root
+      group: root
+      mode: "u=rw,g=r,o=r"
     with_items: "{{ rsyslog_confd_parts | default([]) }}"
-    become: yes
+    become: true
+    notify: RSysLog | Restart rsyslog
     tags:
       - rsyslog
 
-  - name: RSysLog | Restart service
-    service: name=rsyslog state=restarted enabled=yes
-    when: docker_test is not defined
-    become: yes
+  - name: RSysLog | Validate configuration before restart
+    # the honest pre-restart guard: a broken rsyslog.conf would otherwise
+    # take down the system's logging on every converge
+    ansible.builtin.command: rsyslogd -N1
+    changed_when: false
+    become: true
     tags:
       - rsyslog
 
+  - name: RSysLog | Validate configuration before restart
+    # the honest pre-restart guard: a broken rsyslog.conf would otherwise
+    # take down the system's logging on every converge. runs as the LAST
+    # regular task — handlers (the restart) flush after it, so a failed
+    # validation leaves the currently running daemon untouched
+    ansible.builtin.command: rsyslogd -N1
+    changed_when: false
+    become: true
+    tags:
+      - rsyslog
+
+  - name: RSysLog | Ensure service enabled and running
+    # started (not restarted) keeps the idempotence step green; config
+    # changes flow through the Restart handler above
+    ansible.builtin.service:
+      name: rsyslog
+      state: started
+      enabled: true
+    become: true
+    tags:
+      - rsyslog

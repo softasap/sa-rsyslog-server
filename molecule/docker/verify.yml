@@ -1,0 +1,125 @@
+---
+# Verify playbook for the docker scenario (what CI runs).
+# rsyslog runs pure userspace — the full gold acceptance (config valid,
+# 514/tcp+udp listeners, local + remote TCP/UDP log-flow round-trips) works
+# in containers (ubuntu family log path).
+- name: Verify rsyslog server installation (docker)
+  hosts: all
+  gather_facts: true
+  become: true
+  vars:
+    rsyslog_family_log: /var/log/syslog
+  tasks:
+    - name: Verify | Display role under test
+      ansible.builtin.debug:
+        var: role_under_test
+
+    - name: Verify | Collect package facts
+      ansible.builtin.package_facts:
+        manager: auto
+
+    - name: Verify | Assert rsyslog package present
+      ansible.builtin.assert:
+        that:
+          - "'rsyslog' in ansible_facts.packages"
+        fail_msg: "rsyslog package is not installed"
+        success_msg: "rsyslog package is installed"
+
+    - name: Verify | Assert config valid (rsyslogd -N1)
+      ansible.builtin.command: rsyslogd -N1
+      changed_when: false
+      register: rsyslog_config_check
+
+    - name: Verify | Assert config validation exit 0
+      ansible.builtin.assert:
+        that:
+          - rsyslog_config_check.rc == 0
+        fail_msg: "rsyslogd -N1 rejected the configuration"
+        success_msg: "rsyslogd -N1 accepts the configuration"
+
+    - name: Verify | Assert service is active (systemd)
+      ansible.builtin.command: systemctl is-active rsyslog
+      changed_when: false
+      register: rsyslog_service_active
+      # noqa: command-instead-of-module
+
+    - name: Verify | Assert service is enabled (systemd)
+      ansible.builtin.command: systemctl is-enabled rsyslog
+      changed_when: false
+      register: rsyslog_service_enabled
+      # noqa: command-instead-of-module
+
+    - name: Verify | Assert rsyslog service running and enabled (systemd)
+      ansible.builtin.assert:
+        that:
+          - rsyslog_service_active.stdout | trim == 'active'
+          - rsyslog_service_enabled.stdout | trim == 'enabled'
+        fail_msg: "rsyslog service is not running/enabled"
+        success_msg: "rsyslog service is running and enabled"
+
+    - name: Verify | Collect TCP listeners
+      ansible.builtin.command: ss -tln
+      changed_when: false
+      register: rsyslog_tcp
+
+    - name: Verify | Collect UDP listeners
+      ansible.builtin.command: ss -uln
+      changed_when: false
+      register: rsyslog_udp
+
+    - name: Verify | Assert 514/tcp and 514/udp listeners bound
+      ansible.builtin.assert:
+        that:
+          - "':514' in rsyslog_tcp.stdout"
+          - "':514' in rsyslog_udp.stdout"
+        fail_msg: "the remote-collection listeners (514/tcp, 514/udp) are not bound"
+        success_msg: "remote-collection listeners bound on 514/tcp and 514/udp"
+
+    - name: Verify | GOLD local | logger a unique marker
+      ansible.builtin.command: logger 'MOLECULE-ACCEPTANCE-rsyslog'
+      changed_when: false
+
+    - name: Verify | GOLD local | Assert the marker lands in the log file
+      ansible.builtin.shell: "grep -c 'MOLECULE-ACCEPTANCE-rsyslog' {{ rsyslog_family_log }}"
+      changed_when: false
+      register: local_flow
+      retries: 10
+      delay: 2
+      until: local_flow.stdout | int > 0
+
+    - name: Verify | Assert local log-flow works
+      ansible.builtin.assert:
+        that:
+          - local_flow.stdout | int > 0
+        fail_msg: "the local logger marker never reached {{ rsyslog_family_log }}"
+        success_msg: "local log-flow works (marker collected into {{ rsyslog_family_log }})"
+
+    - name: Verify | GOLD remote | Send markers to the 514/tcp and 514/udp listeners
+      ansible.builtin.shell: |
+        logger -n 127.0.0.1 -P 514 -T 'MOLECULE-REMOTE-TCP-rsyslog'
+        logger -n 127.0.0.1 -P 514 -d 'MOLECULE-REMOTE-UDP-rsyslog'
+      changed_when: false
+
+    - name: Verify | GOLD remote | Assert both remote markers land
+      ansible.builtin.shell: "grep -cE 'MOLECULE-REMOTE-(TCP|UDP)-rsyslog' {{ rsyslog_family_log }}"
+      changed_when: false
+      register: remote_flow
+      retries: 10
+      delay: 2
+      until: remote_flow.stdout | int >= 2
+
+    - name: Verify | Assert remote log-flow works (TCP + UDP)
+      ansible.builtin.assert:
+        that:
+          - remote_flow.stdout | int >= 2
+        fail_msg: "the remote markers never reached {{ rsyslog_family_log }}"
+        success_msg: "remote log-flow works (TCP + UDP markers collected into {{ rsyslog_family_log }})"
+
+    - name: Verify | Report rsyslog version
+      ansible.builtin.shell: "rsyslogd -v | head -1"
+      changed_when: false
+      register: rsyslog_version_out
+
+    - name: Verify | Show rsyslog version
+      ansible.builtin.debug:
+        msg: "rsyslogd reports {{ rsyslog_version_out.stdout | trim }} (package {{ ansible_facts.packages['rsyslog'][0].version | default('n/a') }})"

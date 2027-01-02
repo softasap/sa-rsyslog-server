@@ -1,0 +1,2 @@
+- src: softasap.sa-rsyslog-server
+  name: sa_rsyslog_server
